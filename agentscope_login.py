@@ -94,6 +94,7 @@ def _click_first_visible(page, keywords):
     """
     selectors = [
         "button",
+        "a",
         "[role='button']",
         "a[role='button']",
         "input[type='submit']",
