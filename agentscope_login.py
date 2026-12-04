@@ -18,13 +18,16 @@ TG_CHAT = os.getenv("TG_CHAT_ID", "")
 LOGIN_URL = "https://platform.agentscope.io/login"
 DEPLOY_URL = "https://platform.agentscope.io/deploy"
 
+# ---------- 截图目录 ----------
+SHOT_DIR = os.getenv("SCREENSHOT_DIR", ".")
+try:
+    os.makedirs(SHOT_DIR, exist_ok=True)
+except Exception:
+    SHOT_DIR = "."
+
 # ---------- 关键词 ----------
-# 部署按钮：精确匹配（"Deploy QwenPaw" 对应 <a href="/deploy">Deploy QwenPaw</a>）
-DEFAULT_DEPLOY_KEYWORDS = ["Deploy QwenPaw", "一键部署 QwenPaw", "部署"]
-# QWENPaw 打开按钮
+DEFAULT_DEPLOY_KEYWORDS = ["Deploy QwenPaw", "一键部署 QwenPaw", "一键部署QwenPaw", "部署"]
 DEFAULT_QWEN_KEYWORDS = ["Open QWENPAW", "打开 QWENPAW", "打开QWENPAW"]
-# 弹窗关闭关键词：已移除 "关闭"/"Close"/"明白"/"了解" 等宽泛词，
-# 避免误命中插件卡片描述（上一次日志失败的根因）
 DEFAULT_NOTIFICATION_KEYWORDS = [
     "Got it", "Got It", "OK", "Okay", "I Know",
     "知道了", "我知道了", "不再提示",
@@ -45,7 +48,8 @@ NOTIFICATION_KEYWORDS = _merge_env("BUTTON_NOTIFICATION", DEFAULT_NOTIFICATION_K
 
 
 def log(msg):
-    print(f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] {msg}")
+    ts = datetime.now(BEIJING_TZ).strftime("%Y-%m-%d %H:%M:%S")
+    print(f"[{ts}] {msg}")
 
 
 def send_tg(msg):
@@ -62,24 +66,89 @@ def send_tg(msg):
 
 def screenshot(page, name):
     try:
-        page.screenshot(path=f"{name}.png")
-        log(f"📸 截图: {name}.png")
+        path = os.path.join(SHOT_DIR, f"{name}.png")
+        page.screenshot(path=path)
+        log(f"📸 截图: {path}")
     except Exception as e:
         log(f"截图失败 {name}: {e}")
 
 
 def safe_wait_load(page, timeout=8000):
-    """用 domcontentloaded 替代 networkidle，避免 SPA 上随机超时。"""
     try:
         page.wait_for_load_state("domcontentloaded", timeout=timeout)
     except PlaywrightTimeoutError:
         pass
 
 
-def wait_for_token(page, timeout=60000):
+# ---------- React 兼容输入 ----------
+def fill_react_input(page, selector, text):
+    """用原生 value setter + 派发 input/change 事件，兼容 React 受控组件。"""
+    page.evaluate("""
+        ([selector, text]) => {
+            const el = document.querySelector(selector);
+            if (!el) throw new Error('Element not found: ' + selector);
+            const nativeSetter = Object.getOwnPropertyDescriptor(
+                HTMLInputElement.prototype, 'value'
+            ).set;
+            nativeSetter.call(el, text);
+            el.dispatchEvent(new Event('input', { bubbles: true }));
+            el.dispatchEvent(new Event('change', { bubbles: true }));
+        }
+    """, [selector, text])
+
+
+# ---------- 勾选同意条款 ----------
+def accept_terms(page):
+    """勾选同意条款复选框。React 受控组件，无 id/name/label，需特殊处理。"""
+    try:
+        candidates = [
+            page.locator("div:has-text('you agree') input[type='checkbox']"),
+            page.locator("div:has-text('Terms of Service') input[type='checkbox']"),
+            page.locator("div:has-text('Privacy Policy') input[type='checkbox']"),
+            page.locator("input[type='checkbox']"),  # 兜底
+        ]
+        for loc in candidates:
+            if loc.count() == 0:
+                continue
+            for i in range(loc.count()):
+                cb = loc.nth(i)
+                try:
+                    if not cb.is_visible():
+                        continue
+                    if cb.is_checked():
+                        log("ℹ️ 同意条款复选框已勾选")
+                        return True
+                    try:
+                        cb.check(timeout=3000)
+                    except Exception:
+                        cb.evaluate("""
+                            (el) => {
+                                const s = Object.getOwnPropertyDescriptor(
+                                    HTMLInputElement.prototype, 'checked'
+                                ).set;
+                                s.call(el, true);
+                                el.dispatchEvent(new Event('click', {bubbles: true}));
+                                el.dispatchEvent(new Event('change', {bubbles: true}));
+                            }
+                        """)
+                    if cb.is_checked():
+                        log("✅ 同意条款复选框已勾选")
+                        return True
+                except Exception:
+                    continue
+        log("⚠️ 未找到同意条款复选框（平台可能改版）")
+        return False
+    except Exception as e:
+        log(f"⚠️ 勾选条款异常: {e}")
+        return False
+
+
+# ---------- 等待 token ----------
+def wait_for_token(page, timeout=30000):
     try:
         page.wait_for_function(
-            "() => localStorage.getItem('accessToken') !== null", timeout=timeout
+            "() => { const t = localStorage.getItem('accessToken'); return !!t && t.length > 0; }",
+            timeout=timeout,
         )
         return True
     except PlaywrightTimeoutError:
@@ -92,19 +161,44 @@ def wait_for_token(page, timeout=60000):
         return False
 
 
-def click_by_keywords(page, keywords, total_timeout=60000):
+# ---------- 点击登录按钮（等 enabled） ----------
+def click_login_button(page, labels):
+    for label in labels:
+        try:
+            btn = page.locator("button, [role='button']").filter(
+                has_text=re.compile(re.escape(label), re.I)
+            ).first
+            if btn.count() == 0 or not btn.is_visible():
+                continue
+            try:
+                page.wait_for_function(
+                    "(el) => el && !el.disabled && el.getAttribute('aria-disabled') !== 'true'",
+                    arg=btn.element_handle(),
+                    timeout=5000,
+                )
+            except Exception:
+                pass
+            btn.click(timeout=5000)
+            log(f"✅ 已点击登录按钮 '{label}'")
+            return True
+        except Exception as e:
+            log(f"按钮 '{label}' 点击失败: {e}")
+            continue
+    return False
+
+
+# ---------- 查找可点击元素（不点击） ----------
+def find_by_keywords(page, keywords, total_timeout=60000, skip_visible_check=False):
     """
-    找到并点击第一个可见、可用、文本包含关键词的元素。
-    覆盖 button / a[role=button] / [role=button] / a / input[submit|button]。
-    —— 关键修复：补上了普通 <a> 标签，这样 <a href="/deploy">Deploy QwenPaw</a> 才能被找到。
-    —— 文本长度限制 ≤ 60，避免命中大段插件描述。
+    轮询查找第一个可见、可用、文本包含关键词的元素。
+    返回 (element_handle, text) 或 (None, None)。
     """
     start = time.time()
     selectors = [
         "button",
         "a[role='button']",
         "[role='button']",
-        "a",  # ← 关键修复
+        "a",
         "input[type='submit']",
         "input[type='button']",
     ]
@@ -116,8 +210,9 @@ def click_by_keywords(page, keywords, total_timeout=60000):
                 continue
             for el in elements:
                 try:
-                    if not el.is_visible() or not el.is_enabled():
-                        continue
+                    if not skip_visible_check:
+                        if not el.is_visible() or not el.is_enabled():
+                            continue
                     text = (el.text_content() or "").strip()
                     if not text:
                         text = (el.get_attribute("value") or "").strip()
@@ -126,39 +221,59 @@ def click_by_keywords(page, keywords, total_timeout=60000):
                     text_lower = text.lower()
                     for kw in keywords:
                         if kw.lower() in text_lower:
-                            log(f"✅ 命中关键词 '{kw}' → '{text[:60]}'")
-                            try:
-                                el.scroll_into_view_if_needed(timeout=1000)
-                            except Exception:
-                                pass
-                            try:
-                                el.click(timeout=3000)
-                                log("✅ 点击成功")
-                                return text
-                            except Exception as e:
-                                log(f"常规点击失败 ({e})，尝试 JS 点击")
-                                try:
-                                    page.evaluate("(e) => e.click()", el)
-                                    log("✅ JS 点击成功")
-                                    return text
-                                except Exception as e2:
-                                    log(f"JS 点击也失败: {e2}")
-                                    continue
+                            return el, text
                 except Exception:
                     continue
         time.sleep(1)
-    log(f"❌ 在 {total_timeout}ms 内未找到包含关键词的按钮：{keywords}")
-    return None
+    return None, None
 
 
+# ---------- 点击关键词按钮 ----------
+def click_by_keywords(page, keywords, total_timeout=60000):
+    el, text = find_by_keywords(page, keywords, total_timeout=total_timeout)
+    if el is None:
+        log(f"❌ 在 {total_timeout}ms 内未找到包含关键词的按钮：{keywords}")
+        return None
+    log(f"✅ 命中关键词 → '{text[:60]}'")
+    try:
+        el.scroll_into_view_if_needed(timeout=1000)
+    except Exception:
+        pass
+    try:
+        el.click(timeout=3000)
+        log("✅ 点击成功")
+        return text
+    except Exception as e:
+        log(f"常规点击失败 ({e})，尝试 JS 点击")
+        try:
+            el.evaluate("e => e.click()")
+            log("✅ JS 点击成功")
+            return text
+        except Exception as e2:
+            log(f"JS 点击也失败: {e2}")
+            return None
+
+
+# ---------- 检测可见按钮是否存在 ----------
+def has_visible_button(page, keywords):
+    for sel in ["button", "a[role='button']", "[role='button']", "a"]:
+        try:
+            for el in page.query_selector_all(sel):
+                try:
+                    if not el.is_visible():
+                        continue
+                    t = (el.text_content() or "").strip()
+                    if 0 < len(t) <= 60 and any(k.lower() in t.lower() for k in keywords):
+                        return True
+                except Exception:
+                    continue
+        except Exception:
+            continue
+    return False
+
+
+# ---------- 关闭弹窗 ----------
 def dismiss_popups(page, keywords=None, max_clicks=8, interval=0.6):
-    """
-    安全关闭弹窗：
-    - 只点 <button>，绝不点 <a> / 任意 <div>
-    - 文本长度 ≤ 30，避免命中正文/插件描述
-    - 优先在 [role=dialog] / .ant-modal 等弹窗容器内查找
-    —— 上一次失败就是因为关键词"关闭"命中插件卡片描述，误导航到详情页。
-    """
     if keywords is None:
         keywords = NOTIFICATION_KEYWORDS
 
@@ -171,7 +286,6 @@ def dismiss_popups(page, keywords=None, max_clicks=8, interval=0.6):
     ]
     for _ in range(max_clicks):
         hit = None
-        # ① 优先弹窗容器内
         for csel in dialog_selectors:
             try:
                 container = page.locator(csel)
@@ -190,7 +304,6 @@ def dismiss_popups(page, keywords=None, max_clicks=8, interval=0.6):
                     continue
             if hit:
                 break
-        # ② 兜底：全页 <button>
         if not hit:
             for kw in keywords:
                 try:
@@ -222,7 +335,11 @@ def dismiss_popups(page, keywords=None, max_clicks=8, interval=0.6):
     return clicked
 
 
+# ---------- 处理单个账号 ----------
 def process_account(username, password, account_index):
+    """
+    返回 (success: bool, error_msg: str|None)
+    """
     log(f"--- 开始处理账号 {account_index}: {username} ---")
     with sync_playwright() as p:
         browser = p.chromium.launch(headless=HEADLESS, args=["--no-sandbox"])
@@ -236,36 +353,44 @@ def process_account(username, password, account_index):
             page.wait_for_timeout(2000)
             screenshot(page, f"01_login_{account_index}")
 
-            token = page.evaluate("() => localStorage.getItem('accessToken')")
-            if token:
+            token_exists = page.evaluate(
+                "() => { const t = localStorage.getItem('accessToken'); return !!t && t.length > 0; }"
+            )
+            if token_exists:
                 log("ℹ️ 已检测到 accessToken，跳过登录")
             else:
-                log("📝 填写登录表单...")
-                username_input = page.wait_for_selector("#account", timeout=10000)
-                username_input.fill(username)
+                # 填邮箱
+                log("📝 填写登录表单（React 兼容模式）...")
+                page.wait_for_selector("#account", timeout=10000)
+                fill_react_input(page, "#account", username)
                 log("✅ 已填写邮箱")
 
-                password_input = page.wait_for_selector("#password", timeout=10000)
-                password_input.fill(password)
+                # 填密码
+                page.wait_for_selector("#password", timeout=10000)
+                fill_react_input(page, "#password", password)
                 log("✅ 已填写密码")
+                screenshot(page, f"02_filled_{account_index}")
 
-                log("⏳ 按 Enter 键提交登录...")
-                password_input.press("Enter")
-                screenshot(page, f"04_after_enter_{account_index}")
+                # ★ 关键：勾选同意条款
+                log("☑️ 勾选同意条款...")
+                accept_terms(page)
+                screenshot(page, f"03_terms_accepted_{account_index}")
+
+                # 点击登录按钮（等 enabled）
+                log("🖱️ 点击登录按钮...")
+                clicked_btn = click_login_button(
+                    page, ["登录", "Sign In", "Login", "登 录"]
+                )
+                if not clicked_btn:
+                    log("⚠️ 未找到登录按钮，回退 Enter 提交")
+                    try:
+                        page.locator("#password").press("Enter")
+                    except Exception as e:
+                        log(f"Enter 提交失败: {e}")
+                screenshot(page, f"04_after_submit_{account_index}")
 
                 log("⏳ 等待 accessToken 出现...")
                 success = wait_for_token(page, timeout=30000)
-                if not success:
-                    log("Enter 未触发登录，尝试点击登录按钮")
-                    for label in ["登录", "Sign In", "Login"]:
-                        try:
-                            btn = page.get_by_role("button", name=label)
-                            if btn.count() and btn.first.is_visible():
-                                btn.first.click(timeout=3000)
-                                success = wait_for_token(page, timeout=30000)
-                                break
-                        except Exception:
-                            continue
                 if not success:
                     screenshot(page, f"05_login_failed_{account_index}")
                     raise RuntimeError(f"账号 {account_index} 登录失败")
@@ -274,12 +399,12 @@ def process_account(username, password, account_index):
             screenshot(page, f"06_logged_in_{account_index}")
             page.wait_for_timeout(1500)
 
-            # ---------- 0. 安全关闭弹窗（只点 <button>，短文本） ----------
+            # ---------- 关闭弹窗 ----------
             log(f"🔔 关闭可能的弹窗（关键词：{NOTIFICATION_KEYWORDS}）")
             dismiss_popups(page)
             screenshot(page, f"06b_after_dismiss_{account_index}")
 
-            # ---------- 1. 若被误导航到插件/详情页，回首页 ----------
+            # ---------- 误导航回首页 ----------
             if "/deploy" not in page.url and ("/plugin" in page.url or "/agent/" in page.url):
                 log(f"⚠️ 当前不在预期页 {page.url}，返回首页")
                 page.goto("https://platform.agentscope.io/", wait_until="domcontentloaded")
@@ -287,7 +412,7 @@ def process_account(username, password, account_index):
                 page.wait_for_timeout(1500)
                 dismiss_popups(page)
 
-            # ---------- 2. 点击部署按钮（Deploy QwenPaw） ----------
+            # ---------- 点击部署按钮 ----------
             log(f"🔍 查找部署按钮（关键词：{DEPLOY_KEYWORDS}）")
             clicked = click_by_keywords(page, DEPLOY_KEYWORDS, total_timeout=30000)
             if clicked:
@@ -308,53 +433,46 @@ def process_account(username, password, account_index):
             dismiss_popups(page)
             screenshot(page, f"07b_deploy_dismissed_{account_index}")
 
-            # 部署页面上如果还有一次 Deploy 按钮，幂等再点一次
-            if "Deploy" in page.content():
+            # 部署页二次点击（可见按钮检测，替代 page.content()）
+            if has_visible_button(page, DEPLOY_KEYWORDS):
                 retry = click_by_keywords(page, DEPLOY_KEYWORDS, total_timeout=8000)
                 if retry:
                     log(f"✅ 部署页二次点击 '{retry[:40]}'")
                     page.wait_for_timeout(3000)
                     dismiss_popups(page)
 
-            # ---------- 3. 等待部署就绪（轮询 QWENPaw 按钮出现） ----------
+            # ---------- 等待 QWENPaw 按钮出现 ----------
             log("⏳ 等待部署就绪（最多 60 秒）...")
+            ready = False
             for wait_i in range(12):
                 page.wait_for_timeout(5000)
                 dismiss_popups(page)
-                # 只做"是否出现"探测
-                found = False
-                for kw in QWEN_KEYWORDS:
-                    try:
-                        for sel in ["button", "a[role='button']", "[role='button']", "a"]:
-                            for el in page.query_selector_all(sel):
-                                try:
-                                    if not el.is_visible() or not el.is_enabled():
-                                        continue
-                                    txt = (el.text_content() or "").strip()
-                                    if 0 < len(txt) <= 60 and kw.lower() in txt.lower():
-                                        found = True
-                                        break
-                                except Exception:
-                                    continue
-                            if found:
-                                break
-                        if found:
-                            break
-                    except Exception:
-                        continue
-                if found:
+                if has_visible_button(page, QWEN_KEYWORDS):
                     log(f"✅ QWENPaw 按钮已就绪（等待 {5 * (wait_i + 1)}s）")
+                    ready = True
                     break
                 log(f"⏳ 等待中 ({wait_i + 1}/12)")
+            if not ready:
+                log("⚠️ 60s 内 QWENPaw 按钮未出现，仍尝试点击")
 
-            # ---------- 4. 点击 Open QWENPAW（可能开新窗口） ----------
+            # ---------- 点击 Open QWENPAW（先找后点，修 expect_page 超时） ----------
             log(f"🔍 查找 QWENPaw 按钮（关键词：{QWEN_KEYWORDS}）")
-            qwen_clicked = None
+            el, qwen_text = find_by_keywords(page, QWEN_KEYWORDS, total_timeout=60000)
+            if el is None:
+                raise RuntimeError(f"账号 {account_index} 未找到 QWENPaw 按钮")
+            log(f"✅ 找到 QWENPaw 按钮 '{qwen_text[:40]}'")
+
+            new_page = None
             try:
-                with context.expect_page(timeout=10000) as new_page_info:
-                    qwen_clicked = click_by_keywords(page, QWEN_KEYWORDS, total_timeout=60000)
-                    if not qwen_clicked:
-                        raise RuntimeError(f"账号 {account_index} 无法点击 QWENPaw 按钮")
+                with context.expect_page(timeout=15000) as new_page_info:
+                    try:
+                        el.scroll_into_view_if_needed(timeout=1000)
+                    except Exception:
+                        pass
+                    try:
+                        el.click(timeout=3000)
+                    except Exception:
+                        el.evaluate("e => e.click()")
                 new_page = new_page_info.value
                 safe_wait_load(new_page, 10000)
                 log("✅ 新页面（QwenPaw）已加载")
@@ -363,19 +481,13 @@ def process_account(username, password, account_index):
                     new_page.close()
                 except Exception:
                     pass
-            except RuntimeError:
-                raise
             except PlaywrightTimeoutError:
                 log("ℹ️ 未检测到新页面，可能在当前页打开")
                 safe_wait_load(page, 8000)
                 screenshot(page, f"09_qwen_currentpage_{account_index}")
 
             log(f"🎉 账号 {account_index} 处理成功")
-            try:
-                browser.close()
-            except Exception:
-                pass
-            return True
+            return True, None
 
         except Exception as e:
             log(f"❌ 账号 {account_index} 异常: {e}")
@@ -383,13 +495,15 @@ def process_account(username, password, account_index):
                 screenshot(page, f"error_{account_index}")
             except Exception:
                 pass
+            return False, str(e)
+        finally:
             try:
                 browser.close()
             except Exception:
                 pass
-            return False
 
 
+# ---------- 主流程 ----------
 def run():
     accounts_json = os.getenv("ACCOUNTS_JSON", "")
     if accounts_json:
@@ -414,12 +528,12 @@ def run():
             log(f"⚠️ 账号 {idx} 缺少用户名或密码，跳过")
             continue
 
-        success = process_account(username, password, idx)
+        success, err = process_account(username, password, idx)
         end_utc = datetime.now(timezone.utc).astimezone(BEIJING_TZ)
         time_str = end_utc.strftime("%Y-%m-%d %H:%M:%S")
 
         account_results.append(
-            {"username": username, "time": time_str, "success": success}
+            {"username": username, "time": time_str, "success": success, "error": err}
         )
         time.sleep(2)
 
@@ -434,6 +548,8 @@ def run():
         lines.append(f"👤 账号: {r['username']}")
         lines.append(f"⏰ 时间: {r['time']}")
         lines.append("✅ 成功" if r["success"] else "❌ 失败")
+        if not r["success"] and r.get("error"):
+            lines.append(f"💬 原因: {r['error'][:120]}")
         lines.append("")
     lines.append("📊 统计信息:")
     lines.append(f"✅ 成功: {success_count}/{total}")
