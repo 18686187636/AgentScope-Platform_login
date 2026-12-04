@@ -46,6 +46,8 @@ QWEN_KEYWORDS = _merge_env("BUTTON_QWENPAW", DEFAULT_QWEN_KEYWORDS)
 NOTIFICATION_KEYWORDS = _merge_env("BUTTON_NOTIFICATION", DEFAULT_NOTIFICATION_KEYWORDS)
 
 LOGIN_LABELS = ["登录", "Sign In", "Login", "登 录", "Sign in"]
+# 装饰性按钮 class，点击它们不会提交表单
+DECORATIVE_BTN_CLASSES = ["ant-btn-text", "ant-btn-link"]
 
 
 def log(msg):
@@ -81,12 +83,8 @@ def safe_wait_load(page, timeout=8000):
         pass
 
 
-# ---------- 表单输入：真实键盘输入，触发完整事件序列 ----------
+# ---------- 表单输入：真实键盘输入 ----------
 def type_react_input(page, selector, text):
-    """
-    先聚焦 → 全选清空 → 逐字键入（触发 keydown/keypress/input/keyup）→ Tab 失焦。
-    比 fill() / 原生 setter 更能确保 React state 同步。
-    """
     el = page.wait_for_selector(selector, timeout=10000)
     el.click()
     try:
@@ -103,22 +101,6 @@ def type_react_input(page, selector, text):
     except Exception:
         pass
     page.wait_for_timeout(200)
-
-
-# 备用：原生 setter 赋值（保留，必要时手工切换）
-def fill_react_input(page, selector, text):
-    page.evaluate("""
-        ([selector, text]) => {
-            const el = document.querySelector(selector);
-            if (!el) throw new Error('Element not found: ' + selector);
-            const nativeSetter = Object.getOwnPropertyDescriptor(
-                HTMLInputElement.prototype, 'value'
-            ).set;
-            nativeSetter.call(el, text);
-            el.dispatchEvent(new Event('input', { bubbles: true }));
-            el.dispatchEvent(new Event('change', { bubbles: true }));
-        }
-    """, [selector, text])
 
 
 # ---------- 勾选同意条款 ----------
@@ -184,7 +166,7 @@ def wait_for_token(page, timeout=30000):
         return False
 
 
-# ---------- 登录按钮调试：打印命中元素 outerHTML ----------
+# ---------- 登录按钮调试 ----------
 def debug_login_button(page, labels):
     for label in labels:
         try:
@@ -195,37 +177,93 @@ def debug_login_button(page, labels):
             for i in range(n):
                 b = btns.nth(i)
                 try:
-                    html = b.evaluate("el => el.outerHTML")
-                    log(f"🔍 Login[{label}][{i}] visible={b.is_visible()} "
-                        f"enabled={b.is_enabled()} html={html[:180]}")
+                    btn_type = b.get_attribute("type") or "-"
+                    classes = (b.get_attribute("class") or "")[:100]
+                    log(f"🔍 Login[{label}][{i}] type={btn_type} "
+                        f"visible={b.is_visible()} enabled={b.is_enabled()} "
+                        f"class={classes}")
                 except Exception:
                     pass
         except Exception:
             continue
 
 
-# ---------- 点击登录按钮（等 enabled） ----------
+# ---------- 点击登录按钮（★ 核心修复） ----------
 def click_login_button(page, labels):
+    """
+    ★ 核心修复：优先点击 type='submit' 的表单提交按钮。
+    上次日志证明页面有两个 'Login' 按钮：
+      [0] type=button + ant-btn-text  → 装饰性链接按钮（点它不发请求）
+      [1] type=submit + ant-btn-primary + w-full → 真正的提交按钮
+    因此：
+      策略1：优先选择 button[type='submit']
+      策略2：选择 .ant-btn-primary 主按钮
+      策略3：兜底遍历，排除 ant-btn-text / ant-btn-link 装饰样式
+    """
+    # 策略1：type='submit'（最明确）
+    try:
+        submit_btns = page.locator("button[type='submit']")
+        n = submit_btns.count()
+        if n > 0:
+            log(f"🎯 找到 {n} 个 type=submit 按钮")
+        for i in range(n):
+            b = submit_btns.nth(i)
+            try:
+                if not b.is_visible() or not b.is_enabled():
+                    continue
+                text = (b.inner_text() or "").strip()
+                try:
+                    page.wait_for_function(
+                        "(el) => el && !el.disabled",
+                        arg=b.element_handle(),
+                        timeout=3000,
+                    )
+                except Exception:
+                    pass
+                b.click(timeout=5000)
+                log(f"✅ 已点击 submit 登录按钮 '{text[:40]}' [type=submit][{i}]")
+                return True
+            except Exception as e:
+                log(f"submit 按钮[{i}] 点击失败: {e}")
+                continue
+    except Exception as e:
+        log(f"submit 按钮查找异常: {e}")
+
+    # 策略2：ant-btn-primary 主按钮
+    try:
+        primary_btns = page.locator("button.ant-btn-primary").filter(
+            has_text=re.compile(r"登录|Sign In|Login|登 录", re.I)
+        )
+        if primary_btns.count() > 0 and primary_btns.first.is_visible():
+            primary_btns.first.click(timeout=5000)
+            log("✅ 已点击 ant-btn-primary 主按钮")
+            return True
+    except Exception as e:
+        log(f"ant-btn-primary 查找异常: {e}")
+
+    # 策略3：兜底，但排除装饰性按钮
+    log("⚠️ 未找到 type=submit / ant-btn-primary，进入兜底遍历")
     for label in labels:
         try:
-            btn = page.locator("button, [role='button']").filter(
+            btns = page.locator("button, [role='button']").filter(
                 has_text=re.compile(re.escape(label), re.I)
-            ).first
-            if btn.count() == 0 or not btn.is_visible():
-                continue
-            try:
-                page.wait_for_function(
-                    "(el) => el && !el.disabled && el.getAttribute('aria-disabled') !== 'true'",
-                    arg=btn.element_handle(),
-                    timeout=5000,
-                )
-            except Exception:
-                pass
-            btn.click(timeout=5000)
-            log(f"✅ 已点击登录按钮 '{label}'")
-            return True
-        except Exception as e:
-            log(f"按钮 '{label}' 点击失败: {e}")
+            )
+            n = btns.count()
+            for i in range(n):
+                b = btns.nth(i)
+                try:
+                    if not b.is_visible() or not b.is_enabled():
+                        continue
+                    classes = b.get_attribute("class") or ""
+                    if any(c in classes for c in DECORATIVE_BTN_CLASSES):
+                        log(f"⏭️ 跳过装饰性按钮: '{label}'[{i}]")
+                        continue
+                    b.click(timeout=5000)
+                    log(f"✅ 已点击登录按钮 '{label}'[{i}]")
+                    return True
+                except Exception:
+                    continue
+        except Exception:
             continue
     return False
 
@@ -368,15 +406,12 @@ def dismiss_popups(page, keywords=None, max_clicks=8, interval=0.6):
     return clicked
 
 
-# ---------- 登录主流程：含请求监听 ----------
+# ---------- 登录主流程 ----------
 def do_login(page, username, password, account_index):
-    """
-    执行完整登录。成功返回 True；失败抛出 RuntimeError 并携带诊断信息。
-    """
     log(f"🌐 访问登录页面: {LOGIN_URL}")
     page.goto(LOGIN_URL, wait_until="domcontentloaded", timeout=30000)
     safe_wait_load(page, 8000)
-    page.wait_for_timeout(1500)  # 等 React hydration
+    page.wait_for_timeout(1500)
     screenshot(page, f"01_login_{account_index}")
 
     token_exists = page.evaluate(
@@ -386,7 +421,6 @@ def do_login(page, username, password, account_index):
         log("ℹ️ 已检测到 accessToken，跳过登录")
         return True
 
-    # 等登录表单可交互
     try:
         page.wait_for_selector("#account", state="visible", timeout=10000)
         page.wait_for_function(
@@ -396,7 +430,7 @@ def do_login(page, username, password, account_index):
     except Exception:
         pass
 
-    # 填表（真实键盘输入）
+    # 填表
     log("📝 填写登录表单（真实键盘输入）...")
     type_react_input(page, "#account", username)
     log("✅ 已填写邮箱")
@@ -409,24 +443,24 @@ def do_login(page, username, password, account_index):
     accept_terms(page)
     screenshot(page, f"03_terms_accepted_{account_index}")
 
-    # 调试：打印登录按钮 outerHTML
+    # 调试打印
     debug_login_button(page, LOGIN_LABELS)
 
-    # 监听所有 POST 请求，帮助诊断
+    # 收集所有 POST 请求用于诊断
     post_urls = []
     def _on_request(req):
         if req.method == "POST":
             post_urls.append(req.url)
     page.on("request", _on_request)
 
-    # 点击 + 监听 /auth/login
+    # 点击 + 监听 auth/login
     log("🖱️ 点击登录按钮（监听 POST 登录请求）...")
     clicked_btn = False
     req_sent = False
     try:
         with page.expect_request(
             lambda req: "auth/login" in req.url.lower() and req.method == "POST",
-            timeout=20000,
+            timeout=25000,
         ) as req_info:
             clicked_btn = click_login_button(page, LOGIN_LABELS)
             if not clicked_btn:
@@ -438,14 +472,12 @@ def do_login(page, username, password, account_index):
         req_sent = True
         log("✅ 登录请求已发出: POST .../auth/login")
         try:
-            req = req_info.value
-            resp = req.response()
+            resp = req_info.value.response()
             if resp is not None:
                 log(f"📡 登录响应状态: {resp.status}")
                 if resp.status != 200:
                     try:
-                        body = resp.text()
-                        log(f"❌ 响应体: {body[:300]}")
+                        log(f"❌ 响应体: {resp.text()[:300]}")
                     except Exception:
                         pass
             else:
@@ -453,13 +485,13 @@ def do_login(page, username, password, account_index):
         except Exception as e:
             log(f"⚠️ 获取响应失败: {e}")
     except PlaywrightTimeoutError:
-        log("❌ 点击后 20s 内未检测到 POST .../auth/login")
+        log("❌ 点击后 25s 内未检测到 POST .../auth/login")
         if not clicked_btn:
             log("   诊断：未找到/点击到登录按钮")
         else:
-            log("   诊断：已点击按钮，但未发出 auth/login 请求（可能前端校验未通过或按钮是隐藏副本）")
+            log("   诊断：已点击按钮，但未发出 auth/login 请求")
         if post_urls:
-            log(f"🔍 点击期间发出的 POST 请求: {post_urls[-10:]}")
+            log(f"🔍 点击期间发出的 POST: {post_urls[-5:]}")
         else:
             log("🔍 点击期间未发出任何 POST 请求")
         screenshot(page, f"04b_no_request_{account_index}")
@@ -468,7 +500,6 @@ def do_login(page, username, password, account_index):
         log("⏳ 等待 accessToken 写入 localStorage...")
         if wait_for_token(page, timeout=30000):
             return True
-        # token 未出现：打印 localStorage keys 协助排查
         try:
             keys = page.evaluate("() => Object.keys(localStorage)")
             log(f"🔍 localStorage keys: {keys}")
@@ -489,18 +520,15 @@ def process_account(username, password, account_index):
         context = browser.new_context(viewport={"width": 1280, "height": 720})
         page = context.new_page()
         try:
-            # ---------- 登录 ----------
             do_login(page, username, password, account_index)
             log(f"✅ 账号 {account_index} 登录成功")
             screenshot(page, f"06_logged_in_{account_index}")
             page.wait_for_timeout(1500)
 
-            # ---------- 关闭弹窗 ----------
             log(f"🔔 关闭可能的弹窗（关键词：{NOTIFICATION_KEYWORDS}）")
             dismiss_popups(page)
             screenshot(page, f"06b_after_dismiss_{account_index}")
 
-            # ---------- 误导航回首页 ----------
             if "/deploy" not in page.url and ("/plugin" in page.url or "/agent/" in page.url):
                 log(f"⚠️ 当前不在预期页 {page.url}，返回首页")
                 page.goto("https://platform.agentscope.io/", wait_until="domcontentloaded")
@@ -508,7 +536,6 @@ def process_account(username, password, account_index):
                 page.wait_for_timeout(1500)
                 dismiss_popups(page)
 
-            # ---------- 点击部署按钮 ----------
             log(f"🔍 查找部署按钮（关键词：{DEPLOY_KEYWORDS}）")
             clicked = click_by_keywords(page, DEPLOY_KEYWORDS, total_timeout=30000)
             if clicked:
@@ -536,7 +563,6 @@ def process_account(username, password, account_index):
                     page.wait_for_timeout(3000)
                     dismiss_popups(page)
 
-            # ---------- 等待 QWENPaw 就绪 ----------
             log("⏳ 等待部署就绪（最多 60 秒）...")
             ready = False
             for wait_i in range(12):
@@ -550,7 +576,6 @@ def process_account(username, password, account_index):
             if not ready:
                 log("⚠️ 60s 内 QWENPaw 按钮未出现，仍尝试点击")
 
-            # ---------- 点击 Open QWENPAW（先找后点） ----------
             log(f"🔍 查找 QWENPaw 按钮（关键词：{QWEN_KEYWORDS}）")
             el, qwen_text = find_by_keywords(page, QWEN_KEYWORDS, total_timeout=60000)
             if el is None:
